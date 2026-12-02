@@ -1,93 +1,136 @@
-"""Ingesta: fuentes de Voltio Energía -> capa Bronze.
+"""Ingesta: 7 archivos reales de Huawei FusionSolar (data/raw) -> capa Bronze.
 
-Conserva los datos tal como llegan, calcula su huella SHA-256 y genera el reporte
-de calidad automático (_quality_report.json) y los metadatos (_ingestion_metadata.json).
+Conserva los registros fieles en CSV sin imputaciones ni transformaciones de negocio,
+limpiando únicamente espacios sobrantes en los encabezados, descartando hojas vacías
+y registrando huellas SHA-256 (_ingestion_metadata.json) y calidad (_quality_report.json).
 """
 from __future__ import annotations
 
 import json
+import warnings
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
-from flows.common.config import settings
 from flows.common.hashing import sha256_of
 from flows.common.logging import get_logger
 from flows.common.paths import (
     BRONZE,
-    BRONZE_INVERTERS_NAME,
+    BRONZE_ALARMAS_FALLAS_NAME,
+    BRONZE_CR_SIENA_P1_NAME,
+    BRONZE_CR_SIENA_P2_NAME,
+    BRONZE_HOTEL_VILLA_DEL_MAR_NAME,
+    BRONZE_INFORME_INVERSORES_NAME,
+    BRONZE_INFORME_PLANTAS_MENSUAL_NAME,
+    BRONZE_INVENTARIO_INVERSORES_NAME,
     BRONZE_METADATA_NAME,
     BRONZE_QUALITY_NAME,
+    RAW,
+    RAW_ALARMAS_FALLAS,
+    RAW_CR_SIENA_P1,
+    RAW_CR_SIENA_P2,
+    RAW_HOTEL_VILLA_DEL_MAR,
+    RAW_INFORME_INVERSORES,
+    RAW_INFORME_PLANTAS_MENSUAL,
+    RAW_INVENTARIO_INVERSORES,
 )
 
 log = get_logger(__name__)
 
 
-def _generate_synthetic_voltio_data(n_rows: int = 300, seed: int = 42) -> pd.DataFrame:
-    """Genera datos representativos de la flota de Voltio Energía cuando no hay fuente externa."""
-    rng = np.random.default_rng(seed)
-    plants = ["Planta_Cali_Norte", "Planta_Yumbo_Ind", "Planta_Palmira_Log", "Planta_Jamundi_Com"]
-    alarms = ["Ninguna", "Aviso", "Menor", "Grave", "Critica"]
-    interventions = ["Ninguna", "Limpieza de paneles", "Reinicio de inversor", "Cambio de cableado"]
+@dataclass(frozen=True)
+class ExcelSourceSpec:
+    """Especificación declarativa de un archivo Excel de Huawei FusionSolar."""
 
-    plant_col = rng.choice(plants, size=n_rows)
-    capacity_map = {
-        "Planta_Cali_Norte": 100.0,
-        "Planta_Yumbo_Ind": 250.0,
-        "Planta_Palmira_Log": 150.0,
-        "Planta_Jamundi_Com": 80.0,
-    }
-    capacity = np.array([capacity_map[p] for p in plant_col])
-    irradiance = rng.uniform(3.2, 6.5, size=n_rows).round(2)
-    ambient_temp = rng.uniform(21.0, 35.0, size=n_rows).round(1)
-    precipitation = np.where(rng.random(n_rows) < 0.3, rng.uniform(2.0, 45.0, size=n_rows), 0.0).round(1)
-    sun_hours = (irradiance * rng.uniform(0.85, 1.05, size=n_rows)).round(2)
-
-    # Anomalía técnica simulada (caída de rendimiento real independiente del clima)
-    is_anomaly = rng.random(n_rows) < 0.22
-    efficiency_factor = np.where(is_anomaly, rng.uniform(0.55, 0.78, size=n_rows), rng.uniform(0.84, 0.96, size=n_rows))
-    specific_energy = (irradiance * efficiency_factor).round(2)
-    pv_yield = (capacity * specific_energy).round(2)
-    max_power = (capacity * efficiency_factor * rng.uniform(0.75, 0.95, size=n_rows)).round(2)
-    grid_hours = np.where(is_anomaly, rng.uniform(6.0, 10.5, size=n_rows), rng.uniform(11.0, 12.5, size=n_rows)).round(2)
-
-    # Introducir algunos faltantes realistas en temperatura para validar la imputación en Silver
-    temp_with_nulls = ambient_temp.astype(object)
-    null_idx = rng.choice(n_rows, size=max(1, n_rows // 20), replace=False)
-    temp_with_nulls[null_idx] = None
-
-    return pd.DataFrame({
-        "RecordId": range(1, n_rows + 1),
-        "PlantName": plant_col,
-        "Date": pd.date_range("2026-01-01", periods=n_rows, freq="D").astype(str),
-        "StringCapacity_kWp": capacity,
-        "PVYield_kWh": pv_yield,
-        "SpecificEnergy_kWh_kWp": specific_energy,
-        "MaxPower_kW": max_power,
-        "GridConnectionHours": grid_hours,
-        "GlobalIrradiance_kWh_m2": irradiance,
-        "AmbientTemp_C": temp_with_nulls,
-        "Precipitation_mm": precipitation,
-        "SunHours": sun_hours,
-        "AlarmSeverity": np.where(is_anomaly, rng.choice(alarms[1:], size=n_rows), "Ninguna"),
-        "InterventionType": np.where(is_anomaly, rng.choice(interventions[1:], size=n_rows), "Ninguna"),
-        "GridTariff_COP_kWh": rng.choice([820.0, 860.0, 910.0], size=n_rows),
-        "DispatchCost_COP": rng.choice([250000.0, 380000.0, 520000.0], size=n_rows),
-        "PerformanceAnomaly": is_anomaly.astype(int),
-    })
+    key: str
+    raw_filename: str
+    sheet_name: str
+    header_row: int
+    bronze_filename: str
 
 
-def read_source(source: str | None = None) -> pd.DataFrame:
-    """Lee la fuente CSV si existe; si está vacía, genera el dataset base de Voltio Energía."""
-    if source and Path(source).exists():
-        return pd.read_csv(source)
-    return _generate_synthetic_voltio_data(seed=settings.random_state)
+SOURCES: tuple[ExcelSourceSpec, ...] = (
+    ExcelSourceSpec(
+        key="informe_inversores",
+        raw_filename=RAW_INFORME_INVERSORES.name,
+        sheet_name="Sheet1",
+        header_row=1,
+        bronze_filename=BRONZE_INFORME_INVERSORES_NAME,
+    ),
+    ExcelSourceSpec(
+        key="inventario_inversores",
+        raw_filename=RAW_INVENTARIO_INVERSORES.name,
+        sheet_name="Info dispositivo",
+        header_row=0,
+        bronze_filename=BRONZE_INVENTARIO_INVERSORES_NAME,
+    ),
+    ExcelSourceSpec(
+        key="informe_plantas_mensual",
+        raw_filename=RAW_INFORME_PLANTAS_MENSUAL.name,
+        sheet_name="Sheet1",
+        header_row=1,
+        bronze_filename=BRONZE_INFORME_PLANTAS_MENSUAL_NAME,
+    ),
+    ExcelSourceSpec(
+        key="alarmas_fallas",
+        raw_filename=RAW_ALARMAS_FALLAS.name,
+        sheet_name="Alarmas actuales2026-11-28",
+        header_row=0,
+        bronze_filename=BRONZE_ALARMAS_FALLAS_NAME,
+    ),
+    ExcelSourceSpec(
+        key="hotel_villa_del_mar",
+        raw_filename=RAW_HOTEL_VILLA_DEL_MAR.name,
+        sheet_name="Sheet1",
+        header_row=1,
+        bronze_filename=BRONZE_HOTEL_VILLA_DEL_MAR_NAME,
+    ),
+    ExcelSourceSpec(
+        key="cr_siena_p1",
+        raw_filename=RAW_CR_SIENA_P1.name,
+        sheet_name="Sheet1",
+        header_row=1,
+        bronze_filename=BRONZE_CR_SIENA_P1_NAME,
+    ),
+    ExcelSourceSpec(
+        key="cr_siena_p2",
+        raw_filename=RAW_CR_SIENA_P2.name,
+        sheet_name="Sheet1",
+        header_row=1,
+        bronze_filename=BRONZE_CR_SIENA_P2_NAME,
+    ),
+)
+
+
+def read_excel_source(path: Path, sheet_name: str, header_row: int) -> tuple[pd.DataFrame, list[str]]:
+    """Lee una hoja específica de un Excel de FusionSolar y limpia espacios en encabezados.
+
+    Descarta hojas vacías secundarias (ej. Sheet2, Sheet3) y reporta las hojas descartadas.
+    """
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"Archivo fuente no encontrado: {path}")
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=UserWarning, module="openpyxl")
+        with pd.ExcelFile(path, engine="openpyxl") as xl:
+            all_sheets = list(xl.sheet_names)
+            if sheet_name not in all_sheets:
+                raise ValueError(
+                    f"La hoja '{sheet_name}' no existe en {path.name}. Disponibles: {all_sheets}"
+                )
+            discarded_sheets = [s for s in all_sheets if s != sheet_name]
+            df = pd.read_excel(xl, sheet_name=sheet_name, header=header_row)
+
+    df = df.copy()
+    df.columns = [str(col).strip() for col in df.columns]
+    return df, discarded_sheets
 
 
 def quality_report(df: pd.DataFrame) -> dict:
-    """Resumen de calidad: dimensiones, tipos y faltantes por columna."""
+    """Resumen de calidad por tabla: dimensiones, tipos, nulos y porcentaje de nulos."""
     n_rows, n_cols = df.shape
     null_counts = df.isnull().sum()
     return {
@@ -102,31 +145,62 @@ def quality_report(df: pd.DataFrame) -> dict:
     }
 
 
-def run(source: str | None = None, out_dir: Path = BRONZE) -> dict:
-    """Ejecuta la ingesta hacia Bronze y guarda metadatos + reporte de calidad."""
-    resolved_source = source or settings.inverters_source
-    log.info("Iniciando ingesta de Voltio Energía. Fuente: %s", resolved_source or "sintética")
-    df = read_source(resolved_source)
-
+def run(raw_dir: Path = RAW, out_dir: Path = BRONZE) -> dict:
+    """Ingiere los 7 Excel reales hacia data/bronze/ con metadatos SHA-256 y reporte de calidad."""
+    raw_dir = Path(raw_dir)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    bronze_path = out_dir / BRONZE_INVERTERS_NAME
-    df.to_csv(bronze_path, index=False)
 
-    q_report = quality_report(df)
-    (out_dir / BRONZE_QUALITY_NAME).write_text(
-        json.dumps(q_report, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    ingested_at = datetime.now(UTC).isoformat()
+    tables_metadata: dict[str, dict] = {}
+    quality_tables: dict[str, dict] = {}
+
+    for spec in SOURCES:
+        src_path = raw_dir / spec.raw_filename
+        dst_path = out_dir / spec.bronze_filename
+        df, discarded_sheets = read_excel_source(
+            src_path, sheet_name=spec.sheet_name, header_row=spec.header_row
+        )
+        df.to_csv(dst_path, index=False)
+
+        quality_tables[spec.key] = quality_report(df)
+        tables_metadata[spec.key] = {
+            "source_file": spec.raw_filename,
+            "sheet_name": spec.sheet_name,
+            "discarded_sheets": discarded_sheets,
+            "header_row": spec.header_row,
+            "bronze_file": spec.bronze_filename,
+            "rows": len(df),
+            "cols": int(df.shape[1]),
+            "columns": list(df.columns),
+            "sha256_raw": sha256_of(src_path),
+            "sha256_bronze": sha256_of(dst_path),
+        }
+        log.info(
+            "Bronze [%s]: %d filas x %d cols (%s -> %s)",
+            spec.key,
+            len(df),
+            df.shape[1],
+            spec.raw_filename,
+            spec.bronze_filename,
+        )
 
     metadata = {
-        "source": resolved_source or "synthetic_voltio_seed",
-        "ingested_at": datetime.now(UTC).isoformat(),
-        "rows": len(df),
-        "columns": list(df.columns),
-        "sha256_bronze": sha256_of(bronze_path),
+        "ingested_at": ingested_at,
+        "n_sources": len(SOURCES),
+        "tables": tables_metadata,
     }
     (out_dir / BRONZE_METADATA_NAME).write_text(
         json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8"
     )
-    log.info("Bronze listo: %d registros guardados en %s", len(df), bronze_path)
+
+    full_quality = {
+        "generated_at": ingested_at,
+        "n_tables": len(quality_tables),
+        "tables": quality_tables,
+    }
+    (out_dir / BRONZE_QUALITY_NAME).write_text(
+        json.dumps(full_quality, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    log.info("Capa Bronze completa: %d tablas ingeridas en %s", len(SOURCES), out_dir)
     return metadata

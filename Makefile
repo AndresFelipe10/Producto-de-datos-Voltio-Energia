@@ -1,4 +1,4 @@
-.PHONY: install ingest silver gold train pipeline test lint clean
+.PHONY: install ingest silver gold train simulate pipeline test lint clean
 
 install:
 	pip install -e ".[dev]"
@@ -15,6 +15,9 @@ gold:
 train:
 	python -m flows.job --stage train
 
+simulate:
+	python -m flows.job --stage simulate
+
 pipeline:
 	python -m flows.job --stage all
 
@@ -25,4 +28,4 @@ lint:
 	ruff check .
 
 clean:
-	rm -rf data models .pytest_cache .ruff_cache job.log
+	rm -rf data/bronze data/silver data/gold models .pytest_cache .ruff_cache job.log

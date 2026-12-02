@@ -11,28 +11,24 @@ load_dotenv(ROOT / ".env")
 
 @dataclass(frozen=True)
 class Settings:
-    inverters_source: str
-    climate_source: str
-    alarms_source: str
-    tariffs_source: str
-    costs_source: str
-    performance_drop_threshold: float
     random_state: int
-    test_size: float
     cv_folds: int
+    min_connection_hours: float
+    clipping_dc_threshold: float
+    clipping_ac_threshold: float
+    annual_solar_hours: float
+    reference_cuv_cop_kwh: float
 
 
 def load_settings() -> Settings:
     return Settings(
-        inverters_source=os.getenv("FUSIONSOLAR_INVERTERS_SOURCE", ""),
-        climate_source=os.getenv("CLIMATE_NASA_IDEAM_SOURCE", ""),
-        alarms_source=os.getenv("ALARMS_MAINTENANCE_SOURCE", ""),
-        tariffs_source=os.getenv("TARIFFS_BILLING_SOURCE", ""),
-        costs_source=os.getenv("OM_LOGISTICS_COSTS_SOURCE", ""),
-        performance_drop_threshold=float(os.getenv("PERFORMANCE_DROP_THRESHOLD", "0.15")),
         random_state=int(os.getenv("RANDOM_STATE", "42")),
-        test_size=float(os.getenv("TEST_SIZE", "0.2")),
         cv_folds=int(os.getenv("CV_FOLDS", "5")),
+        min_connection_hours=float(os.getenv("MIN_CONNECTION_HOURS", "300")),
+        clipping_dc_threshold=float(os.getenv("CLIPPING_DC_THRESHOLD", "0.30")),
+        clipping_ac_threshold=float(os.getenv("CLIPPING_AC_THRESHOLD", "0.20")),
+        annual_solar_hours=float(os.getenv("ANNUAL_SOLAR_HOURS", "4100")),
+        reference_cuv_cop_kwh=float(os.getenv("REFERENCE_CUV_COP_KWH", "903.77")),
     )
 
 

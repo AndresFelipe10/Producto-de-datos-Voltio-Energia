@@ -1,4 +1,4 @@
-"""Orquestador: ejecuta las etapas del pipeline en orden."""
+"""Orquestador: ejecuta las 5 etapas del pipeline Medallion + Simulador en orden."""
 import argparse
 import importlib
 
@@ -11,6 +11,7 @@ STAGES = {
     "silver": "flows.01_data_engineering",
     "gold": "flows.03_aggregation",
     "train": "flows.05_ml_models",
+    "simulate": "flows.06_financial_simulator",
 }
 
 
